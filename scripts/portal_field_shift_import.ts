@@ -29,7 +29,20 @@ async function run() {
   const apply = process.argv.includes("--apply");
   if (!fileArg) throw new Error("Usage: node --experimental-strip-types scripts/portal_field_shift_import.ts --file=<reviewed.json|-> [--apply]");
   const file = fileArg.slice("--file=".length);
-  const content = await readFile(file === "-" ? "/dev/stdin" : file, "utf8");
+  let content: string;
+  if (file === "-") {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of process.stdin) {
+      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += data.length;
+      if (size > 100_000) throw new Error("Shift manifest is too large.");
+      chunks.push(data);
+    }
+    content = Buffer.concat(chunks).toString("utf8");
+  } else {
+    content = await readFile(file, "utf8");
+  }
   const rows = verifiedRows(JSON.parse(content));
   const totalMinutes = rows.reduce((sum, row) => sum + row.minutes, 0);
   if (!apply) {

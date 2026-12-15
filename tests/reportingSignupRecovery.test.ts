@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { verifyNewAccount, hasConfirmedPayment } from "../src/gmail/reportingSignupRecovery.ts";
+import { verifyNewAccount, hasConfirmedPayment, chooseReportingContact } from "../src/gmail/reportingSignupRecovery.ts";
 import type { ParsedSweepAndGoNewClientEmail } from "../src/gmail/newClientSourceEmail.ts";
 
 const email: ParsedSweepAndGoNewClientEmail = {
@@ -27,11 +27,12 @@ test("accepts exact current signup and rejects ambiguous, old, and test accounts
 test("one-time recovery requires its own verified positive successful payment", () => {
   const one = {...email,cleanUpFrequency:"One Time"};
   const verified = verifyNewAccount(one, [{...record,cleanup_frequency:""}])!;
-  const payment = {date:"2026-12-14",amount:129,status:"Succeeded",type:"card"};
+  const payment = {date:"2026-12-14",amount:129,status:"Succeeded",type:"credit_card"};
   assert.equal(verified.kind, "one_time");
   assert.equal(hasConfirmedPayment([{...record,payments:[payment]}],verified,one), true);
   assert.equal(hasConfirmedPayment([{...record,payments:[{...payment,status:"declined"}]}],verified,one), false);
   assert.equal(hasConfirmedPayment([{...record,payments:[{...payment,type:"refund"}]}],verified,one), false);
+  assert.equal(hasConfirmedPayment([{...record,payments:[{...payment,type:"credit_memo"}]}],verified,one), false);
   assert.equal(hasConfirmedPayment([{...record,payments:[{...payment,date:"2026-10-14"}]}],verified,one), false);
 });
 
@@ -69,4 +70,15 @@ test("dashboard uses verified original date and suppresses duplicate later exact
   assert.equal(original.leadSourceBreakdown.website_paid,1);
   assert.equal(delayed.oneTimeCleanups,0);
   assert.ok(nativeSql.length >= 2);
+});
+
+test("a verified provider row and separate exact CRM row do not require a contact merge", () => {
+  const verified=verifyNewAccount(email,[record])!;
+  const contacts=[
+    {id:"crm",external_ghl_id:"ghl_id",primary_email:verified.email},
+    {id:"provider",external_sweepgo_id:verified.id,primary_email:verified.email,primary_phone:verified.phone}
+  ];
+  assert.deepEqual(chooseReportingContact(contacts,verified),{safe:true,contactId:"provider"});
+  assert.deepEqual(chooseReportingContact([contacts[0],{...contacts[1],primary_email:"another@domain.invalid"}],verified),{safe:false});
+  assert.deepEqual(chooseReportingContact([contacts[0],{...contacts[1],external_sweepgo_id:"rcl_different"}],verified),{safe:false});
 });

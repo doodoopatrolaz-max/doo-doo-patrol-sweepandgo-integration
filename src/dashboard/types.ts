@@ -114,6 +114,10 @@ export type DashboardOneTimeCleanupMetrics = {
 
 export type DashboardRevenuePerHourMetrics = {
   rawCompletedJobRows: number;
+  completedWorkDates?: string[];
+  completedWorkTechnicianDates?: string[];
+  fieldAssignedRecurringRevenue?: number;
+  fieldCleanupHoursExcluded?: { initial: number; oneTime: number; custom: number };
   eligibleRows: number;
   excludedRows: number;
   sameStopGroupsCreated: number;

@@ -2806,12 +2806,54 @@ describe("dashboard KPI aggregation", () => {
     assert.equal(summary.revenuePerShiftHourMetrics.shiftHours, 3.5);
     assert.equal(summary.revenuePerShiftHourMetrics.unadjustedShiftHours, 3.5);
     assert.equal(summary.averageRevenuePerShiftHour, 37.14);
-    assert.equal(summary.averageRevenuePerShiftHourReason, "Recurring earned revenue, including paid skipped recurring jobs, divided by adjusted recurring shift hours. Initial and one-time cleanup time is removed.");
-    assert(summary.dataNotes.includes("Revenue Per Recurring Shift Hour uses recurring earned revenue, including paid skipped recurring jobs, divided by deduped Sweep&Go shift hours after subtracting initial, one-time, and custom cleanup job time."));
+    assert.equal(summary.averageRevenuePerShiftHourReason, "Field-assigned recurring earned revenue, including paid skips and excluding office assignments, divided by adjusted recurring field shift hours. Initial and one-time cleanup time is removed.");
+    assert(summary.dataNotes.includes("Revenue Per Recurring Shift Hour uses field-assigned recurring earned revenue, including paid skips and excluding office assignments, divided by deduped field shift hours after subtracting initial, one-time, and custom cleanup job time."));
     assert(html.includes("Revenue Per Recurring Shift Hour"));
     assert(html.includes("Recurring Route Productivity"));
     assert(html.includes("Skipped recurring revenue included"));
     assert(html.includes("Paid skipped recurring jobs count as revenue only."));
+  });
+
+  it("withholds a shift-hour rate when completed work is on a date without a shift", async () => {
+    const range = parseDashboardDateRange({ range: "custom", start: "2026-07-01", end: "2026-07-02" });
+    class MissingLaborPool extends CompletedJobsWithShiftPool {
+      override async query(sql: string, params: unknown[] = []) {
+        const result = await super.query(sql, params);
+        if (!sql.includes("FROM sweepandgo_completed_jobs")) return result;
+        return { rows: [...result.rows, {
+          serviceDate: "2026-07-02", technicianKey: "9638", stopFingerprint: "stop-3",
+          jobStatus: "completed", jobType: "recurring", allocatedServicePrice: 70,
+          recordedDurationMinutes: 20, isSpray: false, isInitial: false
+        }, {
+          serviceDate: "2026-07-02", technicianKey: "5528", stopFingerprint: "office-stop",
+          jobStatus: "completed", jobType: "recurring", allocatedServicePrice: 27,
+          recordedDurationMinutes: 20, isSpray: false, isInitial: false
+        }] };
+      }
+    }
+    const result = await new PostgresDashboardDataSource(new MissingLaborPool()).getSummary(range);
+    assert.equal(result.revenuePerHourMetrics.serviceRevenue, 227);
+    assert.equal(result.averageRevenuePerShiftHour, null);
+    assert.match(result.revenuePerShiftHourMetrics.unavailableReason ?? "", /2026-07-02/);
+
+    class PortalLaborPool extends MissingLaborPool {
+      override async query(sql: string, params: unknown[] = []) {
+        if (sql.includes("to_regclass('public.sweepandgo_portal_field_shifts')")) {
+          return { rows: [{ table_name: "sweepandgo_portal_field_shifts" }] };
+        }
+        if (sql.includes("FROM sweepandgo_portal_field_shifts")) {
+          return { rows: [
+            { shiftId: "101", employeeId: "9638", shiftDate: "2026-07-01", durationMinutes: 120, receivedAt: "2026-07-03T14:00:00Z" },
+            { shiftId: "103", employeeId: "9638", shiftDate: "2026-07-02", durationMinutes: 60, receivedAt: "2026-07-03T14:00:00Z" }
+          ] };
+        }
+        return await super.query(sql, params);
+      }
+    }
+    const repaired = await new PostgresDashboardDataSource(new PortalLaborPool()).getSummary(range);
+    assert.equal(repaired.revenuePerShiftHourMetrics.shiftHours, 4.5);
+    assert.equal(repaired.revenuePerShiftHourMetrics.serviceRevenue, 200);
+    assert.equal(repaired.averageRevenuePerShiftHour, 44.44);
   });
 
   it("subtracts non-recurring cleanup duration from recurring shift-hour productivity", async () => {

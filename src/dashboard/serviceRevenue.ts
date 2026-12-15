@@ -126,6 +126,10 @@ function calculateParsedCompletedJobRevenueMetrics(
 
   return {
     rawCompletedJobRows: parsedJobs.length,
+    completedWorkDates: [...new Set(completedJobs.flatMap((job) => job.routeDate ? [job.routeDate] : []))].sort(),
+    completedWorkTechnicianDates: [...new Set(completedJobs.flatMap((job) =>
+      job.routeDate && job.employeeId && /^\d+$/.test(job.employeeId) && job.employeeId !== "5528"
+        ? [job.routeDate + "|" + job.employeeId] : []))].sort(),
     eligibleRows: recurringRevenueJobs.length,
     excludedRows: hardExcludedJobs.length,
     sameStopGroupsCreated: completedStopKeys.size,
@@ -149,6 +153,14 @@ function calculateParsedCompletedJobRevenueMetrics(
     skippedRecurringMissingPriceRows,
     missedCanceledDispatchedRowsExcluded: hardExcludedJobs.length,
     serviceRevenue: roundMoney(serviceRevenue),
+    fieldAssignedRecurringRevenue: recurringRevenueJobs.every((job) => Boolean(job.employeeId))
+      ? roundMoney(recurringRevenueJobs.filter((job) => job.employeeId !== "5528").reduce((sum, job) => sum + (job.price ?? 0), 0))
+      : undefined,
+    fieldCleanupHoursExcluded: {
+      initial: roundMoney(serviceHoursFor(initialCleanupJobs.filter((job) => job.employeeId !== "5528"))),
+      oneTime: roundMoney(serviceHoursFor(oneTimeCleanupJobs.filter((job) => job.employeeId !== "5528"))),
+      custom: roundMoney(serviceHoursFor(customNonRecurringJobs.filter((job) => job.employeeId !== "5528")))
+    },
     serviceHours: roundMoney(serviceHours),
     completedJobs: recurringCompletedJobs.length,
     completedStops: completedStopKeys.size,

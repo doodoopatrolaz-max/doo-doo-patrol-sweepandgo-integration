@@ -198,7 +198,7 @@ export class PostgresDashboardDataSource implements DashboardDataSource {
       averageRevenuePerShiftHour,
       averageRevenuePerShiftHourReason: averageRevenuePerShiftHour === null
         ? (revenuePerShiftHourMetrics.unavailableReason ?? "Revenue Per Recurring Shift Hour unavailable until stored Sweep&Go payroll shift rows include usable shift duration.")
-        : "Recurring earned revenue, including paid skipped recurring jobs, divided by adjusted recurring shift hours. Initial and one-time cleanup time is removed.",
+        : "Field-assigned recurring earned revenue, including paid skips and excluding office assignments, divided by adjusted recurring field shift hours. Initial and one-time cleanup time is removed.",
       revenuePerShiftHourMetrics,
       priorPeriodLeadConversions,
       recurringReturnMetrics: returns,
@@ -922,11 +922,33 @@ export class PostgresDashboardDataSource implements DashboardDataSource {
       [range.startDate, range.endDate]
     );
 
-    const payrollRows = result.rows.filter((row) => stringValue(row.eventType) === "payroll:shift_info");
+    const payrollRows = result.rows.filter((row) =>
+      stringValue(row.eventType) === "payroll:shift_info" && parsePayrollShiftRow(row).employeeId !== "5528");
+    const portalTable = await this.pool.query("SELECT to_regclass('public.sweepandgo_portal_field_shifts') AS table_name");
+    if (portalTable.rows[0]?.table_name) {
+      const portal = await this.pool.query(
+        `SELECT shift_id::text AS "shiftId", employee_id::text AS "employeeId",
+                work_date::text AS "shiftDate", duration_minutes AS "durationMinutes",
+                observed_at::text AS "receivedAt"
+         FROM sweepandgo_portal_field_shifts
+         WHERE work_date BETWEEN $1::date AND $2::date`,
+        [range.startDate, range.endDate]
+      );
+      for (const shift of portal.rows) {
+        payrollRows.push({
+          receivedAt: shift.receivedAt,
+          payload: { data: {
+            employee_id: shift.employeeId, shift_id: shift.shiftId,
+            shift_date: shift.shiftDate, duration_time: Number(shift.durationMinutes)
+          } }
+        });
+      }
+    }
+    const fieldRevenue = revenuePerHourMetrics.fieldAssignedRecurringRevenue;
     const rawShiftRows = payrollRows.length;
     if (rawShiftRows === 0) {
       return {
-        serviceRevenue: revenuePerHourMetrics.serviceRevenue,
+        serviceRevenue: fieldRevenue ?? 0,
         shiftHours: 0,
         unadjustedShiftHours: 0,
         initialCleanupHoursSubtracted: 0,
@@ -947,9 +969,9 @@ export class PostgresDashboardDataSource implements DashboardDataSource {
       .filter((shift) => shift.shiftDate && shift.shiftDate >= range.startDate && shift.shiftDate <= range.endDate));
     const shiftMinutes = dedupedShifts.reduce((sum, shift) => sum + (shift.durationMinutes ?? 0), 0);
     const unadjustedShiftHours = roundMoney(shiftMinutes / 60);
-    const initialCleanupHoursSubtracted = revenuePerHourMetrics.initialCleanupHoursExcluded;
-    const oneTimeCleanupHoursSubtracted = revenuePerHourMetrics.oneTimeCleanupHoursExcluded;
-    const otherNonRecurringHoursSubtracted = revenuePerHourMetrics.customNonRecurringHoursExcluded;
+    const initialCleanupHoursSubtracted = revenuePerHourMetrics.fieldCleanupHoursExcluded?.initial ?? revenuePerHourMetrics.initialCleanupHoursExcluded;
+    const oneTimeCleanupHoursSubtracted = revenuePerHourMetrics.fieldCleanupHoursExcluded?.oneTime ?? revenuePerHourMetrics.oneTimeCleanupHoursExcluded;
+    const otherNonRecurringHoursSubtracted = revenuePerHourMetrics.fieldCleanupHoursExcluded?.custom ?? revenuePerHourMetrics.customNonRecurringHoursExcluded;
     const shiftHours = roundMoney(Math.max(
       0,
       unadjustedShiftHours
@@ -959,12 +981,22 @@ export class PostgresDashboardDataSource implements DashboardDataSource {
     ));
     const dedupedShiftRows = dedupedShifts.length;
     const technicianShiftHours = technicianShiftHourBreakdown(dedupedShifts);
-    const revenuePerShiftHour = revenuePerHourMetrics.serviceRevenue > 0 && shiftHours > 0
-      ? roundMoney(revenuePerHourMetrics.serviceRevenue / shiftHours)
+    const coveredShiftDates = new Set(dedupedShifts.flatMap((shift) =>
+      shift.shiftDate && (shift.durationMinutes ?? 0) > 0 ? [shift.shiftDate] : []));
+    const coveredShiftTechnicianDates = new Set(dedupedShifts.flatMap((shift) =>
+      shift.shiftDate && shift.employeeId && (shift.durationMinutes ?? 0) > 0
+        ? [shift.shiftDate + "|" + shift.employeeId] : []));
+    const missingShiftDates = [...new Set([
+      ...(revenuePerHourMetrics.completedWorkDates ?? []).filter((date) => !coveredShiftDates.has(date)),
+      ...(revenuePerHourMetrics.completedWorkTechnicianDates ?? [])
+        .filter((key) => !coveredShiftTechnicianDates.has(key)).map((key) => key.split("|")[0])
+    ])].sort();
+    const revenuePerShiftHour = missingShiftDates.length === 0 && fieldRevenue !== undefined && fieldRevenue > 0 && shiftHours > 0
+      ? roundMoney(fieldRevenue / shiftHours)
       : null;
 
     return {
-      serviceRevenue: revenuePerHourMetrics.serviceRevenue,
+      serviceRevenue: fieldRevenue ?? 0,
       shiftHours,
       unadjustedShiftHours,
       initialCleanupHoursSubtracted,
@@ -976,9 +1008,13 @@ export class PostgresDashboardDataSource implements DashboardDataSource {
       technicianShiftHours,
       revenuePerShiftHour,
       status: revenuePerShiftHour === null ? "unavailable" : "available",
-      unavailableReason: revenuePerShiftHour === null
-        ? "Adjusted recurring shift hours were not positive after removing non-recurring cleanup time."
-        : undefined
+      unavailableReason: missingShiftDates.length > 0
+        ? `Field shift hours are incomplete for ${missingShiftDates.join(", ")} despite completed work.`
+        : fieldRevenue === undefined
+          ? "Field-assigned recurring revenue is unavailable because one or more service records lack technician identifiers."
+          : revenuePerShiftHour === null
+          ? "Adjusted recurring shift hours were not positive after removing non-recurring cleanup time."
+          : undefined
     };
   }
 
@@ -1244,6 +1280,17 @@ export class PostgresDashboardDataSource implements DashboardDataSource {
            AND es.match_status = 'matched'
        ) email_sources ON TRUE`
       : "";
+    const recoveryTable = await this.pool.query("SELECT to_regclass('public.reporting_signup_recovery') AS table_name");
+    const nativeExclusion = recoveryTable.rows[0]?.table_name ? `AND NOT EXISTS (
+           SELECT 1 FROM reporting_signup_recovery rr
+           WHERE rr.kind='one_time' AND (
+             (rr.sweepgo_client_id=oi.client_identifier AND
+              abs((COALESCE(we.received_at,oi.created_at) AT TIME ZONE 'America/Phoenix')::date - rr.signup_date) <= 7)
+             OR
+             (rr.customer_email=lower(trim(oi.customer_email)) AND
+              (COALESCE(we.received_at,oi.created_at) AT TIME ZONE 'America/Phoenix')::date = rr.signup_date)
+           )
+         )` : "";
     const result = await this.pool.query(
       `SELECT /* one_time_cleanup_reporting_rows */
               (COALESCE(we.received_at, oi.created_at) AT TIME ZONE '${DASHBOARD_REPORTING_TIME_ZONE}')::date::text AS cleanup_date,
@@ -1266,12 +1313,35 @@ export class PostgresDashboardDataSource implements DashboardDataSource {
            oi.event_type = 'client:client_onboarding_onetime'
            OR oi.service_type ILIKE '%one%time%'
            OR oi.service_type ILIKE '%one_time%'
-         )`,
+         )
+         ${nativeExclusion}`,
       [range.startDate, range.endDate]
     );
+    const recovered = recoveryTable.rows[0]?.table_name ? await this.pool.query(
+      `SELECT r.signup_date::text AS cleanup_date,
+              'reporting:gmail_verified_signup' AS event_type,
+              concat('reporting:gmail:', r.gmail_message_id) AS trigger_event_fingerprint,
+              r.customer_email, r.sweepgo_client_id AS client_identifier,
+              'one_time' AS service_type,
+              jsonb_build_object('phone',r.customer_phone) AS payload,
+              jsonb_build_array(jsonb_build_object(
+                'email_source',es.email_source,
+                'source_confidence',es.source_confidence,
+                'clean_up_frequency',es.clean_up_frequency,
+                'how_heard_about_us',es.how_heard_about_us,
+                'how_heard_about_us_details',es.how_heard_about_us_details,
+                'source_bucket',es.source_bucket,
+                'email_received_at',es.email_received_at
+              )) AS email_source_evidence
+       FROM reporting_signup_recovery r
+       JOIN sweepandgo_new_client_email_sources es USING (gmail_message_id)
+       WHERE r.kind='one_time' AND r.signup_date BETWEEN $1::date AND $2::date
+         `,
+      [range.startDate, range.endDate]
+    ) : { rows: [] };
     const grouped = new Map<string, OneTimeCleanupSignup>();
 
-    for (const row of result.rows) {
+    for (const row of [...result.rows, ...recovered.rows]) {
       const cleanupDate = stringValue(row.cleanup_date);
       if (!cleanupDate) {
         continue;
@@ -2087,7 +2157,7 @@ function dataNotes(input: {
   if (input.revenuePerShiftHourMetrics.status !== "available") {
     notes.push(input.revenuePerShiftHourMetrics.unavailableReason ?? "Revenue Per Recurring Shift Hour is unavailable until stored Sweep&Go payroll shift rows include usable shift duration.");
   } else {
-    notes.push("Revenue Per Recurring Shift Hour uses recurring earned revenue, including paid skipped recurring jobs, divided by deduped Sweep&Go shift hours after subtracting initial, one-time, and custom cleanup job time.");
+    notes.push("Revenue Per Recurring Shift Hour uses field-assigned recurring earned revenue, including paid skips and excluding office assignments, divided by deduped field shift hours after subtracting initial, one-time, and custom cleanup job time.");
   }
   notes.push("Initial and one-time cleanup jobs are excluded from recurring productivity.");
   if (input.closeRateMetrics.totalPriorPeriodLeadConversions > 0) {
